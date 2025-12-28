@@ -156,6 +156,27 @@ class GitDiffParser:
 
         return entries
 
+    def get_merge_base(self, base_branch: str = "main") -> str | None:
+        """Get the merge base commit between base_branch and HEAD.
+
+        Args:
+            base_branch: The base branch to compare against.
+
+        Returns:
+            The merge base commit hash or None if not found.
+        """
+        try:
+            result = subprocess.run(
+                ["git", "merge-base", base_branch, "HEAD"],
+                cwd=self.repo_path,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return result.stdout.strip()
+        except subprocess.CalledProcessError:
+            return None
+
     def get_pr_files(self, base_branch: str = "main") -> list[DiffEntry]:
         """Get files changed in the current PR/branch vs base.
 
@@ -165,17 +186,8 @@ class GitDiffParser:
         Returns:
             List of DiffEntry objects.
         """
-        # Find merge base
-        try:
-            result = subprocess.run(
-                ["git", "merge-base", base_branch, "HEAD"],
-                cwd=self.repo_path,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            merge_base = result.stdout.strip()
-        except subprocess.CalledProcessError:
+        merge_base = self.get_merge_base(base_branch)
+        if not merge_base:
             return []
 
         return self.get_changed_files(merge_base, "HEAD")
@@ -401,6 +413,16 @@ class IncrementalParser:
                 }
                 for cls in symbols.classes
             ],
+            "variables": [
+                {
+                    "name": var.name,
+                    "symbol_type": var.symbol_type.value,
+                    "signature": var.signature,
+                    "start_line": var.start_line,
+                    "end_line": var.end_line,
+                }
+                for var in symbols.variables
+            ],
         }
         return json.dumps(data)
 
@@ -411,6 +433,7 @@ class IncrementalParser:
             FieldSymbol,
             FunctionSymbol,
             ImportInfo,
+            Symbol,
             SymbolType,
         )
 
@@ -482,12 +505,25 @@ class IncrementalParser:
                 fields=fields,
             ))
 
+        variables = [
+            Symbol(
+                name=var["name"],
+                symbol_type=SymbolType(var["symbol_type"]),
+                file_path=data["file_path"],
+                signature=var.get("signature", ""),
+                start_line=var["start_line"],
+                end_line=var["end_line"],
+            )
+            for var in data.get("variables", [])
+        ]
+
         return FileSymbols(
             file_path=data["file_path"],
             language=language,
             imports=imports,
             functions=functions,
             classes=classes,
+            variables=variables,
         )
 
     def save(self) -> None:
@@ -593,10 +629,12 @@ class IncrementalRepoMap:
         Returns:
             Updated RepositoryMap with PR changes boosted.
         """
-        diff_entries = self.diff_parser.get_pr_files(base_branch)
-        diff_files = [e.file_path for e in diff_entries if e.status != "D"]
+        merge_base = self.diff_parser.get_merge_base(base_branch)
+        if not merge_base:
+            # Fall back to full rebuild if we can't find merge base
+            return self.update(full_rebuild=True)
 
-        return self.update(diff_files=diff_files)
+        return self.update(base_ref=merge_base, head_ref="HEAD")
 
     def _scan_files(self) -> Iterator[str]:
         """Scan repository for supported files."""
@@ -605,7 +643,8 @@ class IncrementalRepoMap:
             dirs[:] = [
                 d for d in dirs
                 if not any(
-                    Path(root) / d == self.repo_path / pattern.strip("**/")
+                    Path(root) / d == self.repo_path / pattern.removeprefix("**/")
+                        .removesuffix("/**")
                     for pattern in self.config.exclude_patterns
                     if "**" in pattern
                 )

@@ -672,7 +672,9 @@ class SymbolExtractor:
         if not name_node:
             return None
 
-        name = self._get_text(name_node, source)
+        name = self._get_text(name_node, source).strip()
+        if not name:
+            return None
 
         # Check visibility (exported if starts with uppercase)
         visibility = Visibility.PUBLIC if name[0].isupper() else Visibility.PRIVATE
@@ -1141,7 +1143,10 @@ class SymbolExtractor:
                 if type_node.type != "struct_type":
                     continue
 
-                name = self._get_text(name_node, source)
+                name = self._get_text(name_node, source).strip()
+                if not name:
+                    continue
+
                 visibility = Visibility.PUBLIC if name[0].isupper() else Visibility.PRIVATE
 
                 # Extract fields

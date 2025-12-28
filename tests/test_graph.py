@@ -323,6 +323,73 @@ def main():
 
         assert builder.graph.node_count() >= 4  # 2 files + 2 functions
 
+    def test_symbol_collision_handling(self) -> None:
+        """Test that symbols with the same name in different files don't collide."""
+        # Two files with the same class name
+        source_a = '''
+class User:
+    def get_name(self):
+        pass
+'''
+        source_b = '''
+class User:
+    def get_email(self):
+        pass
+'''
+        builder = GraphBuilder()
+        builder.add_file("models/user_v1.py", Language.PYTHON, source_a)
+        builder.add_file("models/user_v2.py", Language.PYTHON, source_b)
+
+        # Both User classes should exist in the graph
+        user_v1 = builder.graph.get_node("models/user_v1.py:User")
+        user_v2 = builder.graph.get_node("models/user_v2.py:User")
+
+        assert user_v1 is not None
+        assert user_v2 is not None
+        assert user_v1.id != user_v2.id
+
+        # Symbol index should have both entries
+        assert len(builder._symbol_index["User"]) == 2
+
+        # Qualified index should resolve correctly
+        assert builder._qualified_index["models/user_v1.py:User"] == "models/user_v1.py:User"
+        assert builder._qualified_index["models/user_v2.py:User"] == "models/user_v2.py:User"
+
+    def test_symbol_resolution_with_context(self) -> None:
+        """Test that symbol resolution prefers same-file symbols."""
+        source_a = '''
+class Base:
+    pass
+
+class Derived(Base):
+    pass
+'''
+        source_b = '''
+class Base:
+    pass
+
+class OtherDerived(Base):
+    pass
+'''
+        builder = GraphBuilder()
+        builder.add_file("module_a.py", Language.PYTHON, source_a)
+        builder.add_file("module_b.py", Language.PYTHON, source_b)
+        builder.build_edges()
+
+        # Check that inheritance edges point to the correct base classes
+        # Derived in module_a should inherit from Base in module_a
+        inherit_edges = builder.graph.get_edges_by_type(EdgeType.INHERITS_FROM)
+
+        derived_edges = [e for e in inherit_edges if "Derived" in e.source_id]
+        for edge in derived_edges:
+            # Each Derived class should inherit from a Base in the same file
+            source_file = edge.source_id.split(":")[0]
+            target_file = edge.target_id.split(":")[0]
+            assert source_file == target_file, (
+                f"Derived in {source_file} should inherit from Base in same file, "
+                f"but got {target_file}"
+            )
+
 
 class TestCallGraphExtractor:
     """Tests for call graph extraction."""

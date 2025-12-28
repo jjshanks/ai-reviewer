@@ -301,7 +301,10 @@ class GraphBuilder:
         """Initialize the graph builder."""
         self.graph = DependencyGraph()
         self._file_symbols: dict[str, FileSymbols] = {}
-        self._symbol_index: dict[str, str] = {}  # name -> node_id mapping
+        # Maps symbol names to list of node_ids (handles name collisions)
+        self._symbol_index: dict[str, list[str]] = defaultdict(list)
+        # Maps qualified names (file_path:symbol_name) to node_id for precise lookup
+        self._qualified_index: dict[str, str] = {}
 
     def add_file(self, file_path: str, language: Language, source_code: str | bytes) -> None:
         """Add a file to the graph.
@@ -364,7 +367,8 @@ class GraphBuilder:
                 signature=func.signature,
             )
             self.graph.add_node(node)
-            self._symbol_index[func.name] = node_id
+            self._symbol_index[func.name].append(node_id)
+            self._qualified_index[f"{file_path}:{func.name}"] = node_id
 
             # Add CONTAINS edge from file to function
             self.graph.add_edge(GraphEdge(
@@ -386,7 +390,8 @@ class GraphBuilder:
                 signature=cls.signature,
             )
             self.graph.add_node(class_node)
-            self._symbol_index[cls.name] = class_node_id
+            self._symbol_index[cls.name].append(class_node_id)
+            self._qualified_index[f"{file_path}:{cls.name}"] = class_node_id
 
             # Add CONTAINS edge from file to class
             self.graph.add_edge(GraphEdge(
@@ -408,7 +413,9 @@ class GraphBuilder:
                     signature=method.signature,
                 )
                 self.graph.add_node(method_node)
-                self._symbol_index[f"{cls.name}.{method.name}"] = method_node_id
+                qualified_method = f"{cls.name}.{method.name}"
+                self._symbol_index[qualified_method].append(method_node_id)
+                self._qualified_index[f"{file_path}:{qualified_method}"] = method_node_id
 
                 # Add CONTAINS edge from class to method
                 self.graph.add_edge(GraphEdge(
@@ -429,7 +436,8 @@ class GraphBuilder:
                 end_line=var.end_line,
             )
             self.graph.add_node(node)
-            self._symbol_index[var.name] = node_id
+            self._symbol_index[var.name].append(node_id)
+            self._qualified_index[f"{file_path}:{var.name}"] = node_id
 
             # Add CONTAINS edge from file to variable
             self.graph.add_edge(GraphEdge(
@@ -469,7 +477,7 @@ class GraphBuilder:
 
             # Add inheritance edges
             for base in cls.bases:
-                base_id = self._resolve_symbol(base)
+                base_id = self._resolve_symbol(base, context_file=file_path)
                 if base_id:
                     self.graph.add_edge(GraphEdge(
                         source_id=class_node_id,
@@ -479,7 +487,7 @@ class GraphBuilder:
 
             # Add interface implementation edges
             for interface in cls.interfaces:
-                interface_id = self._resolve_symbol(interface)
+                interface_id = self._resolve_symbol(interface, context_file=file_path)
                 if interface_id:
                     self.graph.add_edge(GraphEdge(
                         source_id=class_node_id,
@@ -532,18 +540,47 @@ class GraphBuilder:
 
         return None
 
-    def _resolve_symbol(self, symbol_name: str) -> str | None:
+    def _resolve_symbol(
+        self, symbol_name: str, context_file: str | None = None
+    ) -> str | None:
         """Resolve a symbol name to a node ID.
+
+        Uses a multi-step resolution strategy:
+        1. Try qualified name lookup (file_path:symbol_name) if context provided
+        2. Try direct symbol index lookup
+        3. For ambiguous matches, prefer symbols from the same file as context
+        4. Fall back to the first registered symbol
 
         Args:
             symbol_name: The symbol name to resolve.
+            context_file: Optional file path for disambiguation.
 
         Returns:
             The node ID if found, None otherwise.
         """
+        # Try qualified index first if we have context
+        if context_file:
+            qualified_key = f"{context_file}:{symbol_name}"
+            if qualified_key in self._qualified_index:
+                return self._qualified_index[qualified_key]
+
         # Check direct symbol index
         if symbol_name in self._symbol_index:
-            return self._symbol_index[symbol_name]
+            candidates = self._symbol_index[symbol_name]
+            if candidates:
+                # If only one candidate, return it
+                if len(candidates) == 1:
+                    return candidates[0]
+
+                # Multiple candidates - try to disambiguate
+                if context_file:
+                    # Prefer symbols from the same file
+                    for node_id in candidates:
+                        if node_id.startswith(context_file + ":"):
+                            return node_id
+
+                # Return the first one (first registered)
+                return candidates[0]
 
         # Check for qualified names (ClassName.method_name)
         parts = symbol_name.split(".")
@@ -551,7 +588,15 @@ class GraphBuilder:
             for i in range(len(parts)):
                 partial = ".".join(parts[i:])
                 if partial in self._symbol_index:
-                    return self._symbol_index[partial]
+                    candidates = self._symbol_index[partial]
+                    if candidates:
+                        if len(candidates) == 1:
+                            return candidates[0]
+                        if context_file:
+                            for node_id in candidates:
+                                if node_id.startswith(context_file + ":"):
+                                    return node_id
+                        return candidates[0]
 
         return None
 
